@@ -8,6 +8,21 @@ name: Build Win7 llama.cpp v1.0.0 (W-2245 + RTX A4000 sm_86)
 #   - artifact 名带 a4000，避免与线路C混淆
 # 其它不变：Win7 兼容补丁、Ninja CUDA、--parallel 2、UI 关闭、门禁、SHA2 签名前置在实机侧。
 # 免费构建机：GitHub Actions windows-2022 runner
+#
+# 2026-12-01 同步 Win7 API Set 根治（与线路E Prism 一致）：
+#   根因：v142 + 新 SDK 默认链接 mincore.lib -> api-ms-win-core-*-l1-2-0
+#         （Win8+ 契约），Win7 只认 l1-1-0。与 fork 无关，是构建环境问题。
+#   本包历史产物是旧 SDK 时期构建、CPU 版实机正常；但 workflow 若不锁 SDK，
+#   以后任何一次重编（runner 镜像已滚动到新 SDK）都会产出 Win7 启动即挂的包。
+#   三处修复：(1) SDK 锁 10.0.17763.0；(2) /NODEFAULTLIB:mincore.lib；
+#             (3) import-audit 加 l1-2-0 检测并改为硬门禁。
+#
+# 注意：本补丁修的是"重编后 API Set 断裂"，不修 stock GPU 版 --version 空
+#       （后者是 3 个 CUDA DLL 未与 exe 同目录，摆渡时拷齐即可）。
+#
+# 用途分工（不可互相替换）：
+#   线路D stock = 标准 GGUF 模型（Qwen3.5-9B-QVAC / Saluki 27B）
+#   线路E Prism = 三值模型（Ternary-Bonsai-2.5-27B PTQ1_0），stock 无三值内核。
 
 on:
   workflow_dispatch:
@@ -35,11 +50,17 @@ jobs:
             -y --no-progress --limit-output
           Write-Host "VS2019 BuildTools installed."
 
-      - name: Setup VS2019 x64 developer environment
+      # ===== Win7 根治关键 1/3：锁定 SDK 到 10.0.17763.0 =====
+      # 与 Prism 线路E 同源问题：v142 + runner 新 SDK(26100/22621) 默认链接
+      # mincore.lib，把 GetCommandLineW 等基础 API 重定向到 api-ms-win-core-*-l1-2-0
+      # （Win8+ 契约），Win7 ApiSetSchema 只有 l1-1-0 -> 启动弹"丢失 DLL"。
+      # _WIN32_WINNT=0x0601 只管头文件，管不到 import lib 层，故无效。
+      - name: Setup VS2019 x64 developer environment (SDK pinned 10.0.17763.0 for Win7)
         uses: ilammy/msvc-dev-cmd@v1
         with:
           vsversion: '2019'
           arch: x64
+          sdk: '10.0.17763.0'
 
       - name: Show CMake version
         shell: pwsh
@@ -130,6 +151,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           cmake -S llama.cpp-1.0.0 -B build-cpu -C w2245-cache.cmake -G "Visual Studio 16 2019" -A x64 `
+            -DCMAKE_SYSTEM_VERSION=10.0.17763.0 `
+            "-DCMAKE_EXE_LINKER_FLAGS=/NODEFAULTLIB:mincore.lib" `
             -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP_ENABLED=OFF `
             -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF `
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
@@ -159,6 +182,8 @@ jobs:
           # （/Od /RTC1），既拖慢数倍又触发 MSVC constexpr 报错。
           cmake -S llama.cpp-1.0.0 -B build-cuda -C w2245-cache.cmake -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_SYSTEM_VERSION=10.0.17763.0 `
+            "-DCMAKE_EXE_LINKER_FLAGS=/NODEFAULTLIB:mincore.lib" `
             -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe `
             -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 `
             -DCMAKE_CUDA_COMPILER="$cudaBin\nvcc.exe" `
@@ -183,10 +208,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cmake build (cuda) failed" }
 
       # ---------- 门禁 ----------
-      - name: Win7 compatibility gate (import-audit.ps1)
+      # ===== Win7 根治关键 3/3：硬门禁 =====
+      # 产物若含 Win8+ API 或 l1-2-0+ API Set 契约，直接 fail 构建。
+      - name: Win7 compatibility gate (import-audit.ps1, HARD)
         shell: pwsh
         id: audit
-        continue-on-error: true
         run: |
           $exe = if ('${{ matrix.variant }}' -eq 'cuda') { 'build-cuda\bin\llama-server.exe' } else { 'build-cpu\bin\Release\llama-server.exe' }
           if (-not (Test-Path $exe)) { throw "exe not found for audit: $exe" }
@@ -212,6 +238,43 @@ jobs:
           $audit = if ('${{ steps.audit.outcome }}' -eq 'success') { 'PASS' } else { 'AUDIT_FAIL' }
           "audit=$audit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Get-ChildItem deploy | Format-Table Name,Length
+
+      # ---------- 写入 exe 版本资源（厂商/版本/描述） ----------
+      # 中文用 base64 传入，规避 YAML/控制台编码歧义；rcedit 只改 PE 资源段(.rsrc)，
+      # 不碰 import table，故不影响上面 Win7 硬门禁的结论。放在门禁之后执行。
+      - name: Stamp exe version info (rcedit v2.0.0)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function From-B64([string]$b64) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) }
+          $company   = From-B64 'bGxhbWEuYXBw'
+          $desc      = From-B64 'V2luN+mAgumFjeS/ruaUueWSjOaehOW7ujIwMjYtMTFCeeaxn+aZk+ejig=='
+          $product   = From-B64 'bGxhbWEuY3BwIFdpbjcg6YCC6YWN54mI'
+          $copyright = From-B64 'Q29weXJpZ2h0IChjKSAyMDI2IGxsYW1hLmFwcA=='
+          $ver = '1.0.0.0'
+
+          $rcedit = "$env:RUNNER_TEMP\rcedit-x64.exe"
+          Invoke-WebRequest -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" -OutFile $rcedit -UseBasicParsing
+          if (-not (Test-Path $rcedit)) { throw "rcedit download failed" }
+
+          foreach ($exe in @('llama-server.exe','llama-cli.exe')) {
+            $path = "deploy\$exe"
+            if (-not (Test-Path $path)) { continue }
+            & $rcedit $path `
+              --set-version-string "CompanyName" $company `
+              --set-version-string "FileDescription" $desc `
+              --set-version-string "ProductName" $product `
+              --set-version-string "LegalCopyright" $copyright `
+              --set-version-string "FileVersion" $ver `
+              --set-version-string "ProductVersion" $ver `
+              --set-file-version $ver `
+              --set-product-version $ver
+            if ($LASTEXITCODE -ne 0) { throw "rcedit failed on $exe" }
+            Write-Host "Stamped version info on $exe"
+          }
+          # 回读验证：Get-Item.VersionInfo 读的是 PE 资源，确认中文写入正确
+          $vi = (Get-Item 'deploy\llama-server.exe').VersionInfo
+          Write-Host ("VERIFY CompanyName={0} | FileDescription={1} | FileVersion={2}" -f $vi.CompanyName, $vi.FileDescription, $vi.FileVersion)
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
