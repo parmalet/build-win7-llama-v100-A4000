@@ -23,7 +23,10 @@
 #>
 param(
   [Parameter(Mandatory=$true)][string]$Path,
-  [string]$DumpbinPath = ""
+  [string]$DumpbinPath = "",
+  # -Soft: report Win8+ findings but never exit non-zero (for auditing NVIDIA
+  # prebuilt CUDA DLLs that we cannot fix by rebuilding - warn & record only).
+  [switch]$Soft
 )
 
 $ErrorActionPreference = "Stop"
@@ -57,6 +60,16 @@ $blRegex = ($blacklist | ForEach-Object { [regex]::Escape($_) }) -join "|"
 # api-ms-win-<contract>-l2-x-y.dll  = Win8+  -> FAIL on Win7
 # Note: contract names use letters/digits/hyphen, e.g. "core-libraryloader".
 $apiSetBadRegex = 'api-ms-win-[a-z0-9-]+-l1-[2-9]-[0-9]+\.dll|api-ms-win-[a-z0-9-]+-l[2-9]-[0-9]+-[0-9]+\.dll'
+
+# ---- Contract names absent from Win7 ApiSetSchema (any version suffix) ----
+# api-ms-win-security-systemfunctions-*  (RtlGenRandom/SystemFunction036):
+#   the CONTRACT NAME itself is Win8-era; Win7's ApiSetSchema v2 does not carry it,
+#   so even the -l1-1-0 suffix fails to resolve -> loader pops missing-DLL.
+#   Raised by real-machine testing on A4000 (2026-12-02): Dependencies showed it
+#   red next to libraryloader-l1-2-0. Kill it regardless of version suffix.
+# api-ms-win-crt-* is intentionally NOT here: UCRT (KB2999226) makes those
+#   resolvable on Win7 SP1 and llama.cpp links the static CRT anyway.
+$apiSetNameBadRegex = 'api-ms-win-security-systemfunctions-[a-z0-9-]*\.dll'
 
 # Known-good import DLLs for a Win7-clean binary (system + our runtime deps)
 # CUDA runtime DLLs are shipped with our artifact; cuda.dll/nvcuda.dll come from
@@ -111,7 +124,7 @@ foreach ($t in $targets) {
   if ([string]::IsNullOrWhiteSpace($text) -or $text -notmatch "\.dll") {
     Write-Host "[ERROR] dumpbin -imports returned no parseable output for $($t.Name)" -ForegroundColor Red
     Write-Host "        raw output length: $($out.Count) lines (dumpbin failed or option not recognized?)" -ForegroundColor Red
-    exit 1
+    if ($Soft) { $failTotal++; continue } else { exit 1 }
   }
   $dlls = [regex]::Matches($text, "[A-Za-z0-9_\-]+\.dll") |
           ForEach-Object { $_.Value.ToLower() } | Sort-Object -Unique
@@ -119,7 +132,7 @@ foreach ($t in $targets) {
   $hits = [regex]::Matches($text, "(?i)\b($blRegex)\b") |
           ForEach-Object { $_.Value } | Sort-Object -Unique
   # Win8+ API Set contracts (the mincore.lib / new-SDK breakage)
-  $apiSetHits = [regex]::Matches($text, "(?i)($apiSetBadRegex)") |
+  $apiSetHits = [regex]::Matches($text, "(?i)($apiSetBadRegex|$apiSetNameBadRegex)") |
           ForEach-Object { $_.Value.ToLower() } | Sort-Object -Unique
 
   if ($hits.Count -gt 0 -or $apiSetHits.Count -gt 0) {
@@ -144,9 +157,13 @@ foreach ($t in $targets) {
 }
 
 if ($failTotal -gt 0) {
-  Write-Host "`nRESULT: FAIL - $failTotal file(s) import Win8+ APIs/contracts; they will NOT start on Windows 7." -ForegroundColor Red
-  exit 1
+  if ($Soft) {
+    Write-Host "`nRESULT: SOFT-WARN - $failTotal file(s) import Win8+ APIs/contracts (bundled third-party libs; swap DLLs manually)." -ForegroundColor Yellow
+  } else {
+    Write-Host "`nRESULT: FAIL - $failTotal file(s) import Win8+ APIs/contracts; they will NOT start on Windows 7." -ForegroundColor Red
+    exit 1
+  }
 } else {
   Write-Host "`nRESULT: PASS - no Win8+ API imports or API Set contracts detected." -ForegroundColor Green
-  exit 0
+  if (-not $Soft) { exit 0 }
 }
