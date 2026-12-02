@@ -234,6 +234,10 @@ jobs:
               if (Test-Path "$cudaBin\$dll") { Copy-Item "$cudaBin\$dll" deploy\ }
               else { Write-Warning "Missing CUDA DLL: $dll" }
             }
+            # 随包 CUDA DLL 软审：NVIDIA 预编译库若是 Win8+ 构建，会自带 l1-2-0 /
+            # security-systemfunctions 等 Win8+ 契约（硬门禁只扫我们的 exe，扫不到它们）。
+            # 只告警不 fail，结果写入 deploy\CUDA-DLL-AUDIT.txt 随包交付，实机缺契约时优先核对它。
+            & .\import-audit.ps1 -Path deploy -Soft *>&1 | Tee-Object -FilePath deploy\CUDA-DLL-AUDIT.txt
           }
           $audit = if ('${{ steps.audit.outcome }}' -eq 'success') { 'PASS' } else { 'AUDIT_FAIL' }
           "audit=$audit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
