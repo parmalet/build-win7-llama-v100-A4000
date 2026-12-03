@@ -17,8 +17,10 @@ set(CMAKE_CUDA_FLAGS "-D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -allow-unsupported-c
 #   -> 命令行设 -DGGML_NATIVE=OFF 会让 AVX/AVX2/BMI2/SSE42 默认全 ON。
 # 这次运行机 W-2245 支持 AVX2/FMA/BMI2，所以「默认全开」方向正确，但：
 #   (1) 必须显式 FORCE，保证跨 runner 可复现、不依赖 runner 自身 CPU；
-#   (2) AVX-512 必须显式关 —— Cascade Lake 只有 AVX512F/CD/BW/DQ/VL，
-#       没有 VNNI/BF16/VBMI；若 INS_ENB=ON 把它们开了，W-2245 会 0xc000001d。
+#   (2) AVX-512 系显式钉 OFF —— Cascade Lake 只有 AVX512F/CD/BW/DQ/VL，
+#       没有 VNNI/BF16/VBMI。注意：v1.0.0 里这些选项默认就是 OFF（与 INS_ENB
+#       无关，INS_ENB 只影响 SSE42/AVX/AVX2/BMI2），此处 FORCE 的意义是防上游
+#       默认值漂移与配置逃逸；任何一个被误开，W-2245 会 0xc000001d。
 #   (3) AVX2 + 双 FMA 已是 llama.cpp CPU 推理甜点，AVX512 对量化推理收益不稳定
 #       （且部分实现会降频），故默认锁 AVX2 而非 AVX512。
 # 想在 W-2245 上试 AVX512：把 GGML_AVX2 改 OFF、GGML_AVX512 改 ON，
