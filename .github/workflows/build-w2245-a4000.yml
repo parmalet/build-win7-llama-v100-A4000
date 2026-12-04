@@ -2,12 +2,23 @@ name: Build Win7 llama.cpp v1.0.0 (W-2245 + RTX A4000 sm_86)
 
 # 线路D：v1.0.0 引擎，运行机 = Xeon W-2245 (Cascade Lake, AVX2) + RTX A4000 (Ampere sm_86, 16GB)
 # 与线路C(E5640/P2200) 的差异：
-#   - CUDA 架构 61 -> 86（A4000 sm_86）；CUDA 11.4.3 -> 11.8.0
-#     （mmq-few.cu 的 sm_80+ 分支在 nvcc 11.4 下 constexpr 编译失败，11.8 修复）
+#   - CUDA 架构 61 -> 86（A4000 sm_86）
 #   - CPU 基线 SSE4.2 -> AVX2（w2245-cache.cmake；W-2245 双 FMA）
 #   - artifact 名带 a4000，避免与线路C混淆
 # 其它不变：Win7 兼容补丁、Ninja CUDA、--parallel 2、UI 关闭、门禁、SHA2 签名前置在实机侧。
 # 免费构建机：GitHub Actions windows-2022 runner
+#
+# 2026-12-04 方案C：CUDA 回到 11.4.3 全构建（根治"运行时双 runtime"），
+#   并用 mmq-few.cu stub 补丁绕开 11.4 的 constexpr 编译障碍：
+#   - 此前 11.8 静态 cudart 编进 exe + 11.4.3 动态 cudart64_110.dll 给 cublas 用，
+#     违反 NVIDIA version mixing 规则，是 -ngl 99 GEMM 崩溃的构建层根因候选。
+#   - 降为 11.4.3 全构建后：exe 静态 cudart + 随包三件套同为 11.4.3，版本一致。
+#   - 障碍：v1.0.0 的 mmq-few.cu（PR #31533）在 nvcc 11.4 + MSVC v142 下报
+#     "expression must have a constant value"（constexpr 链，11.8 才修）。
+#   - 解法（win7-mmq-few-stub.py）：把外层守卫 `#if !defined(GGML_USE_HIP)...`
+#     改成 `#if 0`，强制走文件末尾 stub（should_use_mmq_few 恒 false）。
+#     文件仍参与编译（链接不断）、constexpr 段跳过、调用点回落 MMVQ/MMQ 常规路径。
+#     few-row 仅优化 batch 2-24，单请求 (-np 1) 用不到，性能零损失。
 #
 # 2026-12-01 同步 Win7 API Set 根治（与线路E Prism 一致）：
 #   根因：v142 + 新 SDK 默认链接 mincore.lib -> api-ms-win-core-*-l1-2-0
@@ -66,6 +77,15 @@ jobs:
         shell: pwsh
         run: cmake --version
 
+      # 方案C 的 mmq-few.cu stub 补丁脚本用 Python；runner 通常自带，缺失则装。
+      - name: Ensure Python (scheme C patch script)
+        if: matrix.variant == 'cuda'
+        shell: pwsh
+        run: |
+          $py = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $py) { choco install python -y --no-progress --limit-output }
+          python --version
+
       - name: Ensure Ninja (CUDA job only)
         if: matrix.variant == 'cuda'
         shell: pwsh
@@ -75,42 +95,39 @@ jobs:
           }
           ninja --version
 
-      # CUDA 11.8.0：sm_86 原生支持（compute_86）。
-      # 注意：不能用 11.4.x —— mmq-few.cu 的 sm_80+ 分支（cp.async）在 nvcc 11.4 +
-      # MSVC 下报 "expression must have a constant value"（constexpr 求值 bug），
-      # 11.8 的 nvcc 修复了该 C++17 constexpr 问题。产物 DLL 仍是 cudart64_110
-      # （CUDA 11.x 全系同名），Win7 + R470 驱动照常兼容。
-      - name: Install CUDA 11.8.0 (CUDA job only)
+      # CUDA 11.4.3：sm_86 原生支持（11.1+ 支持 Ampere）。
+      # 方案C 全构建：exe 静态 cudart + 随包 cublas/cublasLt/cudart 三件套同为 11.4.3，
+      # 消除此前 11.8 静态 runtime / 11.4.3 动态 runtime 双实例共存的 ABI 风险。
+      # 11.4.3 的 cudart64_110.dll 契约干净（Win7 时代构建），无需事后替换 DLL。
+      # mmq-few.cu 的 nvcc 11.4 constexpr 障碍由后续 win7-mmq-few-stub.py 步骤绕开。
+      # CUDART=11040 < 11070，不触发 GGML_CUDA_USE_CUB，故不装 thrust 也不会 C1083。
+      - name: Install CUDA 11.4.3 (CUDA job only)
         if: matrix.variant == 'cuda'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $url = "https://developer.download.nvidia.com/compute/cuda/11.8.0/network_installers/cuda_11.8.0_windows_network.exe"
-          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\cuda1180.exe" -UseBasicParsing
-          # thrust_11.8 必装：CUDA 11.0+ 的 CUB 头文件(include\cub\cub.cuh)随 thrust 组件分发。
-          # llama.cpp v1.0.0 在 CUDART>=11.7 时自动 define GGML_CUDA_USE_CUB，
-          # argsort.cu/cumsum.cu 会 #include <cub/cub.cuh>；漏装 thrust 会报 C1083。
-          # 线路C(CUDA 11.4)因 CUDART=11040<11070 不触发 CUB 路径，故从未暴露。
-          $p = Start-Process -FilePath "$env:RUNNER_TEMP\cuda1180.exe" `
-               -ArgumentList '-s','nvcc_11.8','cudart_11.8','thrust_11.8','cublas_11.8','cublas_dev_11.8','visual_studio_integration_11.8' `
+          $url = "https://developer.download.nvidia.com/compute/cuda/11.4.3/network_installers/cuda_11.4.3_win10_network.exe"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\cuda1143.exe" -UseBasicParsing
+          # 组件名后缀是 _11.4（非 _11.8）；线路C/P2200 已用此组合成功构建过 v1.0.0。
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP\cuda1143.exe" `
+               -ArgumentList '-s','nvcc_11.4','cudart_11.4','cublas_11.4','cublas_dev_11.4','visual_studio_integration_11.4' `
                -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "CUDA 11.8.0 install failed, exit=$($p.ExitCode)" }
-          $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin"
+          if ($p.ExitCode -ne 0) { throw "CUDA 11.4.3 install failed, exit=$($p.ExitCode)" }
+          $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.4\bin"
           "$cudaBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.4" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           & "$cudaBin\nvcc.exe" -V
 
-          # 前置校验：CUB 头文件缺失时立即失败，避免编译到一半才报 C1083。
-          $cubHeader = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\include\cub\cub.cuh"
-          if (-not (Test-Path $cubHeader)) {
-            throw "CUDA CUB header missing: $cubHeader. thrust_11.8 component was not installed correctly."
+          # 前置校验：cudart / cublas 三件套齐全，避免打包阶段才发现缺件。
+          foreach ($dll in @('cudart64_110.dll','cublas64_11.dll','cublasLt64_11.dll')) {
+            if (-not (Test-Path "$cudaBin\$dll")) { throw "CUDA 11.4.3 DLL missing after install: $cudaBin\$dll" }
           }
-          Write-Host "CUDA CUB header present: $cubHeader"
+          Write-Host "CUDA 11.4.3 runtime trio present in $cudaBin"
 
           # 网络安装器常漏装 CUDA 的 VS 集成文件 -> CMake 报 "No CUDA toolset found"。
           # 本 job 用 Ninja 绕开 MSBuild 集成，但复制过去也无害，作为兜底。
           Write-Host "=== CUDA VS integration fix (belt and braces) ==="
-          $vsIntSrc = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\extras\visual_studio_integration\MSBuildExtensions"
+          $vsIntSrc = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.4\extras\visual_studio_integration\MSBuildExtensions"
           $vsIntDst = "C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\MSBuild\Microsoft\VC\v160\BuildCustomizations"
           if (Test-Path $vsIntSrc) {
             New-Item -ItemType Directory -Force -Path $vsIntDst | Out-Null
@@ -143,6 +160,24 @@ jobs:
             throw "Win7 patch markers not found after apply."
           }
           Write-Host "Win7 v1.0.0 patch applied and verified."
+
+      # ===== 方案C 核心：mmq-few.cu 外层守卫改 #if 0（仅 CUDA job）=====
+      # 绕开 nvcc 11.4 + MSVC v142 下 mmq-few.cu 的 constexpr 求值 bug，
+      # 强制走文件末尾 stub（should_use_mmq_few 恒 false，回落 MMVQ/MMQ 常规路径）。
+      # 文件仍参与编译 -> 链接不断；few-row 仅优化 batch 2-24，单请求用不到，零损失。
+      # 脚本幂等、带 stub 完整性自检；Python 在 setup 步骤已确保可用。
+      - name: Apply mmq-few.cu stub patch (scheme C, CUDA job only)
+        if: matrix.variant == 'cuda'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python win7-mmq-few-stub.py llama.cpp-1.0.0
+          if ($LASTEXITCODE -ne 0) { throw "mmq-few.cu stub patch failed" }
+          # 复核：外层守卫已变 #if 0，且 stub 分支仍在
+          $f = "llama.cpp-1.0.0\ggml\src\ggml-cuda\mmq-few.cu"
+          $m = Select-String -Path $f -Pattern "scheme-C-stub" -SimpleMatch -Quiet
+          if (-not $m) { throw "mmq-few.cu scheme-C stub marker missing after patch." }
+          Write-Host "mmq-few.cu scheme-C stub patch verified."
 
       # ---------- CPU: AVX2 基线 ----------
       - name: Configure & build (CPU, AVX2 baseline)
@@ -177,11 +212,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin"
+          $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.4\bin"
           $env:PATH = "$cudaBin;$env:PATH"
           # A4000 = sm_86 / compute 8.6。
           # -DCMAKE_BUILD_TYPE=Release 必须显式给：Ninja 单配置下不设会落 Debug
           # （/Od /RTC1），既拖慢数倍又触发 MSVC constexpr 报错。
+          # w2245-cache.cmake 已 FORCE CMAKE_CUDA_FLAGS 含 -allow-unsupported-compiler，
+          # 让 nvcc 11.4 接受 VS2019(cl 19.2x) host 编译器；勿在此重复传该 flag。
           cmake -S llama.cpp-1.0.0 -B build-cuda -C w2245-cache.cmake -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_SYSTEM_VERSION=10.0.17763.0 `
@@ -189,7 +226,7 @@ jobs:
             -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe `
             -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 `
             -DCMAKE_CUDA_COMPILER="$cudaBin\nvcc.exe" `
-            -DCUDAToolkit_ROOT="C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8" `
+            -DCUDAToolkit_ROOT="C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.4" `
             -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_OPENMP_ENABLED=OFF `
             -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF `
             -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
@@ -220,28 +257,10 @@ jobs:
           if (-not (Test-Path $exe)) { throw "exe not found for audit: $exe" }
           . .\import-audit.ps1 -Path $exe
 
-      # ===== Win7 CUDA DLL 根治 4/4：取得干净的 cudart64_110.dll =====
-      # 2026-12-03 实机定位：CUDA 11.8 自带的 cudart64_110.dll 用新 SDK 编译，
-      # 导入表带 api-ms-win-core-libraryloader-l1-2-0 / localization-l1-2-0 /
-      # security-systemfunctions-l1-1-0 等 Win8+ 契约（见 CUDA-DLL-AUDIT.txt FAIL）。
-      # Win7 loader 加载该 DLL 即失败 -> exe 无输出、起不来（exe 本身硬门禁 PASS 也没用）。
-      # CUDA 11.4.3 (2021, Win7 时代) 的 cudart64_110.dll 契约干净，P2200 实机已验证。
-      # 只装 cudart_11.4 组件、用绝对路径取 DLL；编译阶段已结束，不影响 11.8 工具链。
-      - name: Acquire Win7-clean cudart64_110.dll (CUDA 11.4.3)
-        if: matrix.variant == 'cuda'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $url = "https://developer.download.nvidia.com/compute/cuda/11.4.3/network_installers/cuda_11.4.3_win10_network.exe"
-          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\cuda1143.exe" -UseBasicParsing
-          $p = Start-Process -FilePath "$env:RUNNER_TEMP\cuda1143.exe" `
-               -ArgumentList '-s','cudart_11.4' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "CUDA 11.4.3 cudart install failed, exit=$($p.ExitCode)" }
-          $clean = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.4\bin\cudart64_110.dll"
-          if (-not (Test-Path $clean)) { throw "Win7-clean cudart not found: $clean" }
-          Copy-Item $clean "$env:RUNNER_TEMP\cudart64_110-win7clean.dll" -Force
-          $vi = (Get-Item "$env:RUNNER_TEMP\cudart64_110-win7clean.dll").VersionInfo
-          Write-Host ("Acquired Win7-clean cudart64_110.dll, FileVersion={0}" -f $vi.FileVersion)
+      # ===== Win7 CUDA DLL 根治 4/4：方案C 下已内建 =====
+      # 2026-12-04 起整条 CUDA 工具链 = 11.4.3，cudart64_110.dll 本身就是
+      # Win7 契约干净版，且 exe 静态 cudart 与随包 cublas/cudart 版本一致。
+      # 删除旧的"事后单独换 cudart"步骤，打包段直接从 v11.4\bin 取三件套。
 
       # ---------- 打包 ----------
       - name: Stage deployables
@@ -254,24 +273,24 @@ jobs:
           Copy-Item "$src\llama-server.exe" deploy\
           Copy-Item "$src\llama-cli.exe" deploy\
           if ('${{ matrix.variant }}' -eq 'cuda') {
-            $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.8\bin"
-            # cublas/cublasLt 用 11.8（软审已 PASS，且 11.8 的 cublasLt 对 sm_86 大模型 GEMM 支持更全）
-            foreach ($dll in @('cublas64_11.dll','cublasLt64_11.dll')) {
-              if (Test-Path "$cudaBin\$dll") { Copy-Item "$cudaBin\$dll" deploy\ }
-              else { throw "Missing CUDA DLL: $dll - required bundled runtime dep, abort package." }
+            $cudaBin = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v11.4\bin"
+            # 方案C：三件套全部取自 CUDA 11.4.3，与 exe 内静态 cudart 同版本族。
+            # 逐件记录 FileVersion，便于实机核对"三件套同版本"是否成立。
+            foreach ($dll in @('cudart64_110.dll','cublas64_11.dll','cublasLt64_11.dll')) {
+              if (-not (Test-Path "$cudaBin\$dll")) { throw "Missing CUDA 11.4.3 DLL: $cudaBin\$dll - abort package." }
+              Copy-Item "$cudaBin\$dll" deploy\
+              $vi = (Get-Item "deploy\$dll").VersionInfo
+              Write-Host ("  {0} FileVersion={1}" -f $dll, $vi.FileVersion)
             }
-            # cudart 用 CUDA 11.4.3 的干净版覆盖（11.8 的带 Win8+ 契约，Win7 起不来）
-            $clean = "$env:RUNNER_TEMP\cudart64_110-win7clean.dll"
-            if (-not (Test-Path $clean)) { throw "Win7-clean cudart not staged: $clean" }
-            Copy-Item $clean "deploy\cudart64_110.dll" -Force
-            Write-Host "cudart64_110.dll <- CUDA 11.4.3 (Win7-clean); cublas/cublasLt <- CUDA 11.8"
-            # DLL 审计：cudart 已换成干净版，这里改硬门禁——任何 DLL 带 Win8+ 契约即 fail 构建。
+            Write-Host "CUDA trio <- CUDA 11.4.3 (single runtime family, Win7-clean contracts)."
+            # DLL 审计：cudart 已是干净版，这里升级为硬门禁——任何 DLL 带 Win8+ 契约即 fail。
             # 结果写入 deploy\CUDA-DLL-AUDIT.txt 随包交付，实机可复核。
             # 用 -Soft 跑（脚本不 exit，便于拿到完整审计文本），但这里升级为硬门禁：
             # 只要审计出现 [FAIL]（含 Win8+ 契约），直接 throw 让构建失败。
             $auditText = & .\import-audit.ps1 -Path deploy -Soft *>&1
             $auditText | Tee-Object -FilePath deploy\CUDA-DLL-AUDIT.txt
             if ($auditText -match '\[FAIL\]') { throw "CUDA DLL Win7 gate FAILED: a bundled DLL imports Win8+ APIs/contracts." }
+            "CUDA=11.4.3 (scheme C: full 11.4 build + mmq-few stub, single runtime family)" | Out-File -FilePath deploy\CUDA-VERSION.txt -Encoding ascii
           }
           $audit = if ('${{ steps.audit.outcome }}' -eq 'success') { 'PASS' } else { 'AUDIT_FAIL' }
           "audit=$audit" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append

@@ -6,9 +6,14 @@ name: Smoke Test llama.cpp v1.0.0 (W-2245 + A4000, PASS artifacts)
 #
 # 能测什么（runner 无 GPU）：
 #   1. 两版 exe 能启动（--version）—— 验证静态链接、无 Win8+ API 加载失败
-#   2. GPU 版 3 个 CUDA DLL 齐全 + 启动能解析依赖 —— 避免拷到 Win7 才报缺 DLL
+#   2. GPU 版 3 个 CUDA DLL 齐全 + 同版本族 11.4（方案C 全构建）+ 导入表无 Win8+ 契约
+#      —— 避免拷到 Win7 才报缺 DLL / 双 runtime 混搭
 #   3. CPU 版加载小模型起服务 —— /v1/models 通
 #   4. 带 tools 的 chat 请求被正确处理 —— 证明 --jinja + tool schema 解析正常
+#
+# 2026-12-04 方案C：构建线已改为 CUDA 11.4.3 全构建（exe 静态 cudart + 三件套同为
+#   11.4.3），本冒烟新增"三件套版本族"核对（CUDA-VERSION.txt + DLL FileVersion），
+#   确认不再是 11.8 静态 / 11.4 动态混搭。
 #
 # 测不了什么（必须 Win7+A4000 实机）：
 #   - -ngl 99 真实 GPU offload / 显存分配 / 吞吐
@@ -117,6 +122,26 @@ jobs:
           foreach ($dll in $need) {
             if (-not (Test-Path ".\artifacts\cuda\$dll")) { throw "MISSING CUDA DLL: $dll" }
           }
+          # ---- 方案C 关键判据：三件套同版本族 11.4（杜绝 11.8 静态/11.4 动态混搭）----
+          $verTxt = ".\artifacts\cuda\CUDA-VERSION.txt"
+          if (-not (Test-Path $verTxt)) { throw "CUDA-VERSION.txt missing - not a scheme-C 11.4.3 build?" }
+          $verLine = (Get-Content $verTxt -Raw).Trim()
+          Write-Host "CUDA-VERSION.txt: $verLine"
+          if ($verLine -notmatch '11\.4\.3') { throw "CUDA-VERSION.txt does not declare 11.4.3: $verLine" }
+          foreach ($dll in $need) {
+            $vi = (Get-Item ".\artifacts\cuda\$dll").VersionInfo
+            $fv = "$($vi.FileMajorPart).$($vi.FileMinorPart)"
+            Write-Host ("  {0}: FileVersion={1} (FileMajor.Minor={2})" -f $dll, $vi.FileVersion, $fv)
+            # CUDA 11.4.3 的 DLL FileVersion 形如 11.4.3.x；允许 11.4 前缀，拒绝 11.8
+            if ($fv -ne '11.4') { throw "$dll is not CUDA 11.4 family ($fv) - version mixing risk!" }
+          }
+          # 构建期 DLL 门禁审计文本随包交付，检查无 Win8+ 契约 FAIL
+          $dllAudit = ".\artifacts\cuda\CUDA-DLL-AUDIT.txt"
+          if (Test-Path $dllAudit) {
+            $at = Get-Content $dllAudit -Raw
+            if ($at -match '\[FAIL\]') { throw "CUDA-DLL-AUDIT.txt contains [FAIL] - Win8+ contract in bundled DLL." }
+            Write-Host "CUDA-DLL-AUDIT.txt: no [FAIL] - OK."
+          } else { Write-Warning "CUDA-DLL-AUDIT.txt not found in artifact (build-time gate still applies)." }
           # 用 dumpbin 读 exe 导入表，确认 exe 引用的 CUDA DLL 都在包里
           # （防止构建时链接了别的 DLL 名却拷错文件）。dumpbin 只读 PE，不需要 GPU。
           $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -273,5 +298,5 @@ jobs:
         run: |
           $result = if ('${{ job.status }}' -eq 'success') { 'ALL SMOKE TESTS PASSED' } else { 'SMOKE TEST FAILED - see failed step log' }
           Write-Host "===== $result ====="
-          "## Smoke test: $result`n`n- exe 存在性 + CPU --version: 见步骤 1`n- CUDA DLL 齐全 + PE 导入表: 见步骤 2`n- API/tools: 见步骤 4`n`n注 1：runner 无 GPU，CUDA 版 --version 失败属预期（已改静态验证），未测 -ngl 99 真实 offload。`n注 2：请到 Win7+A4000 实机验证 GPU 加速与真实工具调用。" `
+          "## Smoke test: $result`n`n- exe 存在性 + CPU --version: 见步骤 1`n- CUDA DLL 齐全 + 三件套 11.4 同版本族 + PE 导入表 + 审计无 FAIL: 见步骤 2`n- API/tools: 见步骤 4`n`n注 1：runner 无 GPU，CUDA 版 --version 失败属预期（已改静态验证），未测 -ngl 99 真实 offload。`n注 2：方案C 已把构建线改为 CUDA 11.4.3 全构建，冒烟已核对三件套同版本族（杜绝混搭）。`n注 3：请到 Win7+A4000 实机验证 GPU 加速与真实工具调用。" `
             | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
