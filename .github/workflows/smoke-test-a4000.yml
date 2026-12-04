@@ -128,13 +128,24 @@ jobs:
           $verLine = (Get-Content $verTxt -Raw).Trim()
           Write-Host "CUDA-VERSION.txt: $verLine"
           if ($verLine -notmatch '11\.4\.3') { throw "CUDA-VERSION.txt does not declare 11.4.3: $verLine" }
+          # NVIDIA CUDA DLL 的 FileVersion 格式是 6.14.<CUDA主版本>.<build号>：
+          #   第1/2段 FileMajorPart.FileMinorPart = 6.14（NVIDIA 固定前缀，与 CUDA 版本无关！）
+          #   第3段 FileBuildPart = CUDA 主版本（11 = CUDA 11 家族）
+          #   第4段 FilePrivatePart = 组件 build 号（cudart: 11040=CUDA11.4, 11080=CUDA11.8）
+          # 切勿用 FileMajorPart.FileMinorPart 判版本——它恒为 6.14，必然误判。
           foreach ($dll in $need) {
             $vi = (Get-Item ".\artifacts\cuda\$dll").VersionInfo
-            $fv = "$($vi.FileMajorPart).$($vi.FileMinorPart)"
-            Write-Host ("  {0}: FileVersion={1} (FileMajor.Minor={2})" -f $dll, $vi.FileVersion, $fv)
-            # CUDA 11.4.3 的 DLL FileVersion 形如 11.4.3.x；允许 11.4 前缀，拒绝 11.8
-            if ($fv -ne '11.4') { throw "$dll is not CUDA 11.4 family ($fv) - version mixing risk!" }
+            $cudaMajor = $vi.FileBuildPart
+            Write-Host ("  {0}: FileVersion={1} (CUDA major={2}, build={3})" -f $dll, $vi.FileVersion, $cudaMajor, $vi.FilePrivatePart)
+            if ($cudaMajor -ne 11) { throw "$dll is not CUDA 11.x family (FileBuildPart=$cudaMajor) - version mixing risk!" }
           }
+          # cudart 精确小版本：11040 = CUDA 11.4；11080 = CUDA 11.8（混搭风险）。
+          $cudartVi = (Get-Item ".\artifacts\cuda\cudart64_110.dll").VersionInfo
+          $cudartBuild = $cudartVi.FilePrivatePart
+          if ($cudartBuild -lt 11040 -or $cudartBuild -ge 11080) {
+            throw "cudart64_110.dll build=$cudartBuild is not CUDA 11.4 family (expected 11040; 11080=CUDA 11.8) - version mixing risk!"
+          }
+          Write-Host "cudart build=$cudartBuild -> CUDA 11.4 family OK."
           # 构建期 DLL 门禁审计文本随包交付，检查无 Win8+ 契约 FAIL
           $dllAudit = ".\artifacts\cuda\CUDA-DLL-AUDIT.txt"
           if (Test-Path $dllAudit) {
